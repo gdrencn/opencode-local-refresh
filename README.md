@@ -4,11 +4,11 @@
 
 ## 一行安装或升级（Linux）
 
-下面的命令下载固定版本，校验 SHA-256 后安装到 `/usr/local/bin/opencode-local-refresh`，并清理下载文件。安装不会访问模型服务、要求 API Key 或修改 OpenCode 配置。
-
 ```sh
-(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; trap 'exit 1' HUP INT TERM; curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 'https://github.com/gdrencn/opencode-local-refresh/releases/download/v1.0.0/opencode-local-refresh.sh' -o "$f"; printf '%s  %s\n' '0a9438c5270084bf8cd2e6084689749c159116eba651de84657373cb97774301' "$f" | sha256sum -c -; sh "$f" --install)
+curl -fsSL https://raw.githubusercontent.com/gdrencn/opencode-local-refresh/main/install.sh | sh
 ```
+
+[安装脚本](install.sh) 下载发布版，校验 SHA-256，安装到 `/usr/local/bin/opencode-local-refresh`，并自动清理下载文件。安装不会访问模型服务、要求 API Key 或修改 OpenCode 配置。
 
 需要 `/bin/sh`、Python 3.7+、GNU coreutils、`flock`、`sed`、`cmp`；下载安装还需 `curl`。`/usr/local/bin` 应在 `PATH` 中，目录不可写时安装命令使用 `sudo`。重复安装相同内容会跳过；安装新版时原子替换，不覆盖其他同名程序。已下载脚本也可以直接用 `sh ./opencode-local-refresh.sh` 运行一次刷新。
 
@@ -34,8 +34,8 @@ opencode-local-refresh
 ## 开发验证
 
 ```sh
-sh -n opencode-local-refresh.sh
-shellcheck -s sh opencode-local-refresh.sh
+sh -n opencode-local-refresh.sh && sh -n install.sh
+shellcheck -s sh opencode-local-refresh.sh install.sh
 python3 -IB tests/test_refresh.py
 ```
 
