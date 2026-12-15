@@ -2,6 +2,9 @@
 import json
 import os
 import select
+import shutil
+import socket
+import ssl
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,7 +23,8 @@ STATUS = "/v1/models/status"
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.requests.append(self.path)
-        status, doc = self.server.routes.get(self.path, (404, {}))
+        route = self.server.routes.get(self.path, (404, {}))
+        status, doc = route.pop(0) if isinstance(route, list) else route
         if getattr(self.server, "auth", None) != self.headers.get("Authorization"):
             status, doc = 401, {}
         body = doc if isinstance(doc, bytes) else json.dumps(doc).encode()
@@ -40,18 +44,18 @@ class RefreshTest(unittest.TestCase):
         self.card = {"object": "model", "id": "sample"}
         self.public = {"object": "list", "data": [self.card]}
         self.server.routes = {LIST: (200, self.public)}
-        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread = threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True)
         thread.start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(thread.join)
         self.addCleanup(self.server.shutdown)
-        tmp = tempfile.TemporaryDirectory()
+        tmp = tempfile.TemporaryDirectory(dir=str(SCRIPT.parent))
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve()
         self.directory = self.home / "opencode"
         self.config = self.directory / "opencode.json"
 
-    def refresh(self, success=True, *, dry_run=False, extra_env=None):
+    def refresh(self, success=True, *, dry_run=False, extra_env=None, host="127.0.0.1", port=None):
         args = [str(SCRIPT)]
         if dry_run:
             args.append("--dry-run")
@@ -59,7 +63,7 @@ class RefreshTest(unittest.TestCase):
             args, cwd="/", text=True, capture_output=True, timeout=8,
             env={**os.environ, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home),
                  **(extra_env or {})},
-            input=f"127.0.0.1\n{self.server.server_port}\n",
+            input=f"{host}\n{port or self.server.server_port}\n",
             start_new_session=True,  # no controlling terminal or real API key
         )
         self.assertEqual(result.returncode == 0, success, result.stderr)
@@ -94,8 +98,13 @@ class RefreshTest(unittest.TestCase):
         self.assertIn(str(self.config), output)
         self.assertIn("sample", output)
         self.assertIn("*xhigh", output)
-        self.assertIn("预演", output)
-        self.assertNotIn("已同步", output)
+        self.assertIn("只读预演", output)
+        self.assertIn("将新建文件", output)
+        self.assertIn("新增服务地址", output)
+        self.assertIn("未写入配置", output)
+        self.assertNotIn("已新建配置", output)
+        if sys.platform != "darwin":
+            self.assertNotIn("Desktop", output)
 
     @unittest.skipUnless(sys.platform == "darwin", "requires the macOS application layout")
     def test_macos_desktop_without_cli_and_default_host(self):
@@ -136,9 +145,15 @@ class RefreshTest(unittest.TestCase):
         self.assertIn(str(jsonc), output)
         for name in ("sample", "changed", "fresh"):
             self.assertIn(name, output)
-        self.assertIn("新增 1，更新 1，移除 1，不变 1；baseURL：不变", output)
-        self.assertIn("[移除] obsolete", output)
-        self.refresh()
+        applied = self.refresh()
+        for report in (output, applied):
+            self.assertIn("新增 1 · 更新 1 · 移除 1 · 不变 1 · 服务地址不变", report)
+            self.assertIn("[新增] fresh: medium", report)
+            self.assertIn("[更新] changed: low", report)
+            self.assertIn("[不变] sample: high", report)
+            self.assertIn("[移除] obsolete", report)
+            self.assertNotIn("never-display-this", report)
+        self.assertIn("已更新配置", applied)
         self.assertFalse(self.config.exists())
         saved = json.loads(jsonc.read_text().split("\n", 1)[1])["providers"]["local"]
         self.assertEqual(set(saved["models"]), {"sample", "changed", "fresh"})
@@ -146,7 +161,12 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(saved["headers"], local["headers"])
         self.assertEqual(saved["models"]["sample"], local["models"]["sample"])
         before = self.snapshot()
-        self.assertIn("预计配置内容不变", self.refresh(dry_run=True))
+        preview = self.refresh(dry_run=True)
+        self.assertIn("无需刷新", preview)
+        self.assertNotIn("正式刷新：", preview)
+        repeated = self.refresh()
+        self.assertIn("未重写文件", repeated)
+        self.assertNotIn("已更新配置", repeated)
         self.assertEqual(before, self.snapshot())
 
     def test_preview_rejects_same_dual_config_conflict_as_refresh(self):
@@ -251,22 +271,135 @@ class RefreshTest(unittest.TestCase):
         self.assertNotIn(b"preview-test-key", terminal + out + err)
         self.assertEqual(before, self.snapshot())
 
-    def test_generic_defaults_only_for_missing_endpoint(self):
+    def test_default_markers_are_never_sent_and_empty_levels_need_no_lookup(self):
+        self.card["reasoning_levels"] = []
+        self.refresh()
+        self.assertEqual(self.server.requests, [LIST])
+        inline = self.variants()
+        self.assertEqual(inline[0], {"id": "*off", "body": {"enable_thinking": False}})
+        self.assertEqual(inline[-1], {"id": "*xhigh", "body": {
+            "enable_thinking": True, "reasoning_effort": "xhigh"}})
+        del self.card["reasoning_levels"]
+        self.public["data"].append({"id": "second", "object": "model"})
         for status in (404, 405):
             with self.subTest(status=status):
                 self.server.routes[STATUS] = (status, {})
                 output = self.refresh()
                 variants = self.variants()
                 self.assertEqual([v["id"] for v in variants], ["*off", "*low", "*medium", "*xhigh"])
-                self.assertEqual(variants[0]["body"], {"reasoning_effort": "none"})
-                self.assertIn("sample: *off, *low, *medium, *xhigh（服务端未提供", output)
+                self.assertEqual(variants, inline)
+                for model in ("sample", "second"):
+                    self.assertIn(f"{model}: *off, *low, *medium, *xhigh", output)
+                self.assertEqual(output.count("脚本默认档位"), 1)
 
     def test_inline_levels_do_not_need_status_or_a_key(self):
         self.card["reasoning_levels"] = ["low", "high"]
         self.server.routes[STATUS] = (401, {})
-        self.assertIn("sample: low, high", self.refresh())
+        output = self.refresh()
+        self.assertIn("sample: low, high", output)
+        self.assertNotIn("脚本默认档位", output)
         self.assertEqual(self.server.requests, [LIST])
-        self.assertEqual(self.variants()[1], {"id": "high", "body": {"reasoning_effort": "high"}})
+        self.assertEqual(self.variants()[1], {
+            "id": "high", "body": {"enable_thinking": True, "reasoning_effort": "high"}})
+
+    def test_mixed_catalog_has_one_renderer_and_no_cross_model_changes(self):
+        levels = ["off", "on", "high", "custom"]
+        self.card.update(reasoning_levels=levels, max_tokens=2048)
+        self.refresh()
+        original = self.config.read_bytes()
+        expected = json.loads(original)["providers"]["local"]["models"]["sample"]
+        self.assertEqual(expected["variants"], [
+            {"id": "off", "body": {"enable_thinking": False}},
+            {"id": "on", "body": {"enable_thinking": True}},
+            {"id": "high", "body": {"enable_thinking": True, "reasoning_effort": "high"}},
+            {"id": "custom", "body": {"enable_thinking": True, "reasoning_effort": "custom"}},
+        ])
+        self.public["data"].extend([
+            {"id": "second", "object": "model"}, {"id": "third", "object": "model"},
+            {"id": "default", "object": "model", "reasoning_levels": []},
+        ])
+        self.server.routes[STATUS] = (200, {"models": [
+            {"id": "sample", "reasoning_levels": levels[::-1], "max_tokens": 999},
+            {"id": "second", "reasoning_levels": levels, "max_tokens": 2048},
+            {"id": "third", "reasoning_levels": []},
+        ]})
+        self.server.requests.clear()
+        self.assertIn("[不变] sample", self.refresh(dry_run=True))
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertIn("[不变] sample", self.refresh())
+        self.assertEqual(self.server.requests, [LIST, STATUS, LIST, STATUS])
+        models = json.loads(self.config.read_bytes())["providers"]["local"]["models"]
+        self.assertEqual(models["sample"], expected)
+        self.assertEqual(models["second"], {**expected, "name": "second"})
+        self.assertEqual(models["third"]["variants"], models["default"]["variants"])
+
+    def test_retry_only_transient_failures_and_keep_original_on_exhaustion(self):
+        self.card["reasoning_levels"] = ["low"]
+        self.server.routes[LIST] = [(502, {}), (503, {}), (200, self.public)]
+        self.refresh()
+        self.assertEqual(self.server.requests, [LIST] * 3)
+        before = self.snapshot()
+        for status, attempts in ((504, 3), (400, 1), (403, 1), (500, 1)):
+            self.server.requests.clear()
+            self.server.routes[LIST] = (status, {})
+            self.refresh(False)
+            self.assertEqual(self.server.requests, [LIST] * attempts)
+            self.assertEqual(self.snapshot(), before)
+
+    @unittest.skipUnless(socket.has_ipv6, "IPv6 unavailable")
+    def test_ipv6_loopback(self):
+        class IPv6Server(ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+
+        try:
+            server = IPv6Server(("::1", 0), Handler)
+        except OSError as exc:
+            self.skipTest(str(exc))
+        with server:
+            server.requests = []
+            server.routes = self.server.routes
+            thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+            thread.start()
+            try:
+                for host in ("::1", "[::1]"):
+                    self.refresh(host=host, port=server.server_port)
+                saved = json.loads(self.config.read_bytes())["providers"]["local"]["settings"]
+                self.assertEqual(saved["baseURL"], f"http://[::1]:{server.server_port}/v1")
+            finally:
+                server.shutdown()
+                thread.join()
+
+    @unittest.skipUnless(shutil.which("openssl"), "test certificate requires openssl")
+    def test_https_preview_validates_certificate_without_creating_tls_key_log(self):
+        cert, key, conf = (self.home / name for name in ("cert.pem", "key.pem", "openssl.cnf"))
+        conf.write_text("[req]\ndistinguished_name=dn\nx509_extensions=ext\n"
+                        "[dn]\n[ext]\nsubjectAltName=IP:127.0.0.1\n")
+        subprocess.run(
+            ["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-x509", "-days", "1",
+             "-subj", "/CN=localhost", "-config", str(conf), "-keyout", str(key), "-out", str(cert)],
+            check=True, capture_output=True, timeout=10,
+            env={**os.environ, "HOME": str(self.home), "RANDFILE": str(self.home / ".rnd")},
+        )
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(str(cert), str(key))
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            server.requests = []
+            server.routes = self.server.routes
+            thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+            thread.start()
+            try:
+                before = self.snapshot()
+                args = dict(dry_run=True, host="https://127.0.0.1", port=server.server_port)
+                self.refresh(False, **args)
+                self.assertEqual(server.requests, [])
+                self.refresh(extra_env={"SSL_CERT_FILE": str(cert),
+                                        "SSLKEYLOGFILE": str(self.home / "tls.log")}, **args)
+                self.assertEqual(server.requests, [LIST, STATUS])
+                self.assertEqual(before, self.snapshot())
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_extension_preserves_controls(self):
         rows = [{"id": "sample", "reasoning_levels": ["off", "low"]}]

@@ -15,14 +15,22 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+        include:
+          - os: ubuntu-22.04
+            python: '3.7.17'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: matrix.python
+        with:
+          python-version: ${{ matrix.python }}
       - name: Check shell syntax and command entry points
         run: |
+          python3 -IB tools/build.py --check
           sh -n install.sh
           sh -n opencode-local-refresh.sh
           python3 --version
