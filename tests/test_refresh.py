@@ -4,6 +4,7 @@ import os
 import select
 import shutil
 import socket
+from socketserver import TCPServer
 import ssl
 import sys
 import time
@@ -18,6 +19,13 @@ import unittest
 SCRIPT = Path(__file__).resolve().parents[1] / "opencode-local-refresh.sh"
 LIST = "/v1/models"
 STATUS = "/v1/models/status"
+
+
+class LoopbackServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer normally does reverse DNS here, even for numeric loopback.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -39,7 +47,7 @@ class Handler(BaseHTTPRequestHandler):
 
 class RefreshTest(unittest.TestCase):
     def setUp(self):
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = LoopbackServer(("127.0.0.1", 0), Handler)
         self.server.requests = []
         self.card = {"object": "model", "id": "sample"}
         self.public = {"object": "list", "data": [self.card]}
@@ -348,7 +356,7 @@ class RefreshTest(unittest.TestCase):
 
     @unittest.skipUnless(socket.has_ipv6, "IPv6 unavailable")
     def test_ipv6_loopback(self):
-        class IPv6Server(ThreadingHTTPServer):
+        class IPv6Server(LoopbackServer):
             address_family = socket.AF_INET6
 
         try:
@@ -382,7 +390,7 @@ class RefreshTest(unittest.TestCase):
         )
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(str(cert), str(key))
-        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        with LoopbackServer(("127.0.0.1", 0), Handler) as server:
             server.socket = context.wrap_socket(server.socket, server_side=True)
             server.requests = []
             server.routes = self.server.routes

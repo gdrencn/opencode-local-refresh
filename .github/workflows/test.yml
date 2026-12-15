@@ -40,6 +40,14 @@ jobs:
         run: |
           python3 -IB -u -c '
           import faulthandler, unittest
-          faulthandler.dump_traceback_later(120, exit=True)
-          unittest.main(module=None)
+          class Result(unittest.TextTestResult):
+              def startTest(self, test):
+                  super().startTest(test)
+                  faulthandler.dump_traceback_later(120, exit=True)
+              def stopTest(self, test):
+                  faulthandler.cancel_dump_traceback_later()
+                  super().stopTest(test)
+          class Runner(unittest.TextTestRunner):
+              resultclass = Result
+          unittest.main(module=None, testRunner=Runner)
           ' discover -s tests -v
