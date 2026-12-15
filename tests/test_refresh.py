@@ -205,39 +205,46 @@ class RefreshTest(unittest.TestCase):
         wrapper = (
             "import fcntl, os, sys, termios; "
             "fcntl.ioctl(int(sys.argv[1]), termios.TIOCSCTTY, 0); "
+            "os.close(int(sys.argv[1])); "
             "os.execv(sys.argv[2], sys.argv[2:])"
         )
         master, slave = os.openpty()
         self.addCleanup(os.close, slave)
-        self.addCleanup(os.close, master)
-        with subprocess.Popen(
+        process = subprocess.Popen(
             [sys.executable, "-IB", "-c", wrapper, str(slave), str(SCRIPT), "--dry-run"],
             pass_fds=(slave,), start_new_session=True,
             env={**os.environ, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home)},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        ) as process:
-            try:
-                process.stdin.write(f"127.0.0.1\n{self.server.server_port}\n".encode())
-                process.stdin.flush()
-                terminal = b""
-                deadline = time.monotonic() + 8
-                while b"API Key:" not in terminal:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
-                        self.fail("API key prompt not received on /dev/tty")
-                    chunk = os.read(master, 1024)
-                    self.assertTrue(chunk, "terminal closed before the API key prompt")
-                    terminal += chunk
-                os.write(master, b"preview-test-key\n")
-                out, err = process.communicate(timeout=8)
-                while select.select([master], [], [], 0)[0]:
-                    chunk = os.read(master, 1024)
-                    if not chunk:
-                        break
-                    terminal += chunk
-            finally:
-                if process.poll() is None:
-                    process.kill()
+        )
+        for stream in (process.stdin, process.stdout, process.stderr):
+            self.addCleanup(stream.close)
+
+        def read_until(marker):
+            deadline = time.monotonic() + 8
+            received = b""
+            while marker not in received:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+                    self.fail(f"timed out reading {marker!r} on /dev/tty")
+                chunk = os.read(master, 1024)
+                self.assertTrue(chunk, "unexpected end of terminal output")
+                received += chunk
+            return received
+
+        try:
+            process.stdin.write(f"127.0.0.1\n{self.server.server_port}\n".encode())
+            process.stdin.flush()
+            terminal = read_until(b"API Key:")
+            os.write(master, b"preview-test-key\n")
+            # Darwin can wait for pending terminal output when closing a PTY.
+            # Drain the masked input before waiting for the process to exit.
+            terminal += read_until(b"\n")
+            out, err = process.communicate(timeout=8)
+        finally:
+            os.close(master)
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=2)
         self.assertEqual(process.returncode, 0, err)
         self.assertEqual(self.server.requests, [LIST, LIST])
         self.assertIn(b"*" * len("preview-test-key"), terminal)
