@@ -5,10 +5,14 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import select
+import signal
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
+import time
 import unittest
 
 
@@ -92,20 +96,67 @@ class InstallTest(unittest.TestCase):
         fds = ()
         if tty:
             master, slave = os.openpty()
-            self.addCleanup(os.close, master)
             self.addCleanup(os.close, slave)
-            os.write(master, tty if isinstance(tty, bytes) else b"from-terminal\n")
+            self.addCleanup(os.close, master)
+            # The test captures stdout and stderr through pipes. Never leave
+            # echo queued on the slave for macOS to drain on its last close.
+            mode = termios.tcgetattr(slave)
+            mode[3] &= ~termios.ECHO
+            termios.tcsetattr(slave, termios.TCSANOW, mode)
+            os.set_blocking(master, False)
+            # Acknowledge TIOCSCTTY before the parent queues terminal input.
+            # Keep stdin exclusively for the script piped to /bin/sh -s.
             wrapper = (
                 "import fcntl,os,sys,termios;"
                 "fcntl.ioctl(int(sys.argv[1]), termios.TIOCSCTTY, 0);"
+                "os.close(int(sys.argv[1]));"
+                "os.write(1,b'!');"
                 "os.execv(sys.argv[2],sys.argv[2:])"
             )
             command = [sys.executable, "-IB", "-c", wrapper, str(slave)] + command
             fds = (slave,)
-        result = subprocess.run(
-            command, input=stdin, text=True, capture_output=True, env=self.env,
-            start_new_session=True, pass_fds=fds, timeout=12, cwd=self.home,
+        timeout = 12
+        deadline = time.monotonic() + timeout
+
+        def remaining():
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise subprocess.TimeoutExpired(command, timeout)
+            return seconds
+
+        process = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, env=self.env, start_new_session=True, pass_fds=fds, cwd=self.home,
         )
+        try:
+            if tty:
+                ready = process.stdout.fileno()
+                if not select.select([ready], [], [], remaining())[0]:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                self.assertEqual(os.read(ready, 1), b"!", "PTY setup failed before shell startup")
+                data = tty if isinstance(tty, bytes) else b"from-terminal\n"
+                while data:
+                    if not select.select([], [master], [], remaining())[1]:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    try:
+                        data = data[os.write(master, data):]
+                    except BlockingIOError:
+                        continue
+            stdout, stderr = process.communicate(stdin, timeout=remaining())
+        except BaseException:
+            # A shell descendant can still hold the output pipes after the
+            # shell exits. Kill the whole session's group and never drain it.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=2)
+            raise
+        finally:
+            process.stdin.close()
+            process.stdout.close()
+            process.stderr.close()
+        result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         return result

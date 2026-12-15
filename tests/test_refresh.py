@@ -208,8 +208,8 @@ class RefreshTest(unittest.TestCase):
             "os.execv(sys.argv[2], sys.argv[2:])"
         )
         master, slave = os.openpty()
-        self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
+        self.addCleanup(os.close, master)
         with subprocess.Popen(
             [sys.executable, "-IB", "-c", wrapper, str(slave), str(SCRIPT), "--dry-run"],
             pass_fds=(slave,), start_new_session=True,
@@ -222,13 +222,19 @@ class RefreshTest(unittest.TestCase):
                 terminal = b""
                 deadline = time.monotonic() + 8
                 while b"API Key:" not in terminal:
-                    if not select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
                         self.fail("API key prompt not received on /dev/tty")
-                    terminal += os.read(master, 1024)
+                    chunk = os.read(master, 1024)
+                    self.assertTrue(chunk, "terminal closed before the API key prompt")
+                    terminal += chunk
                 os.write(master, b"preview-test-key\n")
                 out, err = process.communicate(timeout=8)
                 while select.select([master], [], [], 0)[0]:
-                    terminal += os.read(master, 1024)
+                    chunk = os.read(master, 1024)
+                    if not chunk:
+                        break
+                    terminal += chunk
             finally:
                 if process.poll() is None:
                     process.kill()

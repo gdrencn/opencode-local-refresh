@@ -29,4 +29,9 @@ jobs:
           sh opencode-local-refresh.sh --version
           ./opencode-local-refresh.sh --help
       - name: Test installation, updates, preview and refresh in isolation
-        run: python3 -IB -m unittest discover -s tests -v
+        run: |
+          python3 -IB -u -c '
+          import faulthandler, unittest
+          faulthandler.dump_traceback_later(120, exit=True)
+          unittest.main(module=None)
+          ' discover -s tests -v
