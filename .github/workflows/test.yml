@@ -1,0 +1,32 @@
+name: Test
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check shell syntax and command entry points
+        run: |
+          sh -n install.sh
+          sh -n opencode-local-refresh.sh
+          python3 --version
+          sh opencode-local-refresh.sh --version
+          ./opencode-local-refresh.sh --help
+      - name: Test installation, updates, preview and refresh in isolation
+        run: python3 -IB -m unittest discover -s tests -v

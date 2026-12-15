@@ -1,6 +1,9 @@
 """Run the actual CLI against a loopback server and a disposable config."""
 import json
 import os
+import select
+import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import subprocess
@@ -18,6 +21,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.requests.append(self.path)
         status, doc = self.server.routes.get(self.path, (404, {}))
+        if getattr(self.server, "auth", None) != self.headers.get("Authorization"):
+            status, doc = 401, {}
         body = doc if isinstance(doc, bytes) else json.dumps(doc).encode()
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
@@ -42,14 +47,18 @@ class RefreshTest(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.home = Path(tmp.name)
+        self.home = Path(tmp.name).resolve()
         self.directory = self.home / "opencode"
         self.config = self.directory / "opencode.json"
 
-    def refresh(self, success=True):
+    def refresh(self, success=True, *, dry_run=False, extra_env=None):
+        args = [str(SCRIPT)]
+        if dry_run:
+            args.append("--dry-run")
         result = subprocess.run(
-            [str(SCRIPT)], cwd="/", text=True, capture_output=True, timeout=8,
-            env={**os.environ, "XDG_CONFIG_HOME": str(self.home)},
+            args, cwd="/", text=True, capture_output=True, timeout=8,
+            env={**os.environ, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home),
+                 **(extra_env or {})},
             input=f"127.0.0.1\n{self.server.server_port}\n",
             start_new_session=True,  # no controlling terminal or real API key
         )
@@ -59,6 +68,175 @@ class RefreshTest(unittest.TestCase):
     def variants(self):
         config = json.loads(self.config.read_bytes())
         return config["providers"]["local"]["models"]["sample"]["variants"]
+
+    def snapshot(self):
+        # A temporary file created and removed during a preview also touches
+        # the containing directory's timestamp.
+        result = {}
+        for path in [self.home, *self.home.rglob("*")]:
+            stat = path.lstat()
+            content = os.readlink(path) if path.is_symlink() else path.read_bytes() if path.is_file() else None
+            result[path] = (stat.st_ino, stat.st_mode, stat.st_mtime_ns, stat.st_ctime_ns, content)
+        return result
+
+    def test_preview_first_use_is_read_only_and_does_not_launch_cli(self):
+        stub = self.home / "opencode-bin"
+        stub.mkdir()
+        cli = stub / "opencode"
+        cli.write_text('#!/bin/sh\ntouch "$HOME/cli-started"\n')
+        cli.chmod(0o755)
+        before = self.snapshot()
+        output = self.refresh(dry_run=True, extra_env={"PATH": f"{stub}:{os.environ['PATH']}",
+                                                       "TMPDIR": str(self.home)})
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual(self.server.requests, [LIST, STATUS])
+        self.assertIn(str(cli), output)
+        self.assertIn(str(self.config), output)
+        self.assertIn("sample", output)
+        self.assertIn("*xhigh", output)
+        self.assertIn("预演", output)
+        self.assertNotIn("已同步", output)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires the macOS application layout")
+    def test_macos_desktop_without_cli_and_default_host(self):
+        app = self.home / "Applications" / "OpenCode.app"
+        (app / "Contents" / "MacOS").mkdir(parents=True)
+        # Only expose Python: the desktop app must not depend on the CLI.
+        (self.home / "python3").symlink_to(sys.executable)
+        before = self.snapshot()
+        result = subprocess.run(
+            [str(SCRIPT), "--dry-run"], cwd="/", text=True, capture_output=True, timeout=8,
+            env={"HOME": str(self.home), "PATH": str(self.home), "LANG": "en_US.UTF-8"},
+            input=f"\n{self.server.server_port}\n", start_new_session=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("OpenCode.app", result.stdout)
+        self.assertIn(str(self.home / ".config" / "opencode" / "opencode.json"), result.stdout)
+        self.assertEqual(self.server.requests, [LIST, STATUS])
+        self.assertEqual(before, self.snapshot())
+
+    def test_preview_and_real_refresh_agree(self):
+        self.card["reasoning_levels"] = ["high"]
+        self.refresh()
+        jsonc = self.config.with_suffix(".jsonc")
+        doc = json.loads(self.config.read_bytes())
+        local = doc["providers"]["local"]
+        local["headers"] = {"Authorization": "never-display-this"}
+        local["models"].update({"changed": {}, "obsolete": {}})
+        self.config.rename(jsonc)
+        jsonc.write_text("// retained comment\n" + json.dumps(doc))
+        self.public["data"].extend([
+            {"object": "model", "id": "changed", "reasoning_levels": ["low"]},
+            {"object": "model", "id": "fresh", "reasoning_levels": ["medium"]},
+        ])
+        before = self.snapshot()
+        output = self.refresh(dry_run=True)
+        self.assertEqual(before, self.snapshot())
+        self.assertNotIn("never-display-this", output)
+        self.assertIn(str(jsonc), output)
+        for name in ("sample", "changed", "fresh"):
+            self.assertIn(name, output)
+        self.assertIn("新增 1，更新 1，移除 1，不变 1；baseURL：不变", output)
+        self.assertIn("[移除] obsolete", output)
+        self.refresh()
+        self.assertFalse(self.config.exists())
+        saved = json.loads(jsonc.read_text().split("\n", 1)[1])["providers"]["local"]
+        self.assertEqual(set(saved["models"]), {"sample", "changed", "fresh"})
+        self.assertEqual(saved["models"]["changed"]["variants"][0]["id"], "low")
+        self.assertEqual(saved["headers"], local["headers"])
+        self.assertEqual(saved["models"]["sample"], local["models"]["sample"])
+        before = self.snapshot()
+        self.assertIn("预计配置内容不变", self.refresh(dry_run=True))
+        self.assertEqual(before, self.snapshot())
+
+    def test_preview_rejects_same_dual_config_conflict_as_refresh(self):
+        self.directory.mkdir()
+        for path in (self.config, self.config.with_suffix(".jsonc")):
+            path.write_text('{"providers":{"local":{}}}')
+        before = self.snapshot()
+        for preview in (True, False):
+            self.assertIn("都定义了 local", self.refresh(False, dry_run=preview))
+            self.assertEqual(before, self.snapshot())
+
+    def test_preview_resolves_symlink_without_replacing_it(self):
+        self.directory.mkdir()
+        real = self.home / "my config.jsonc"
+        real.write_text('{"providers":{}, // keep\n}\n')
+        self.config.symlink_to(real)
+        before = self.snapshot()
+        self.assertIn(str(real), self.refresh(dry_run=True))
+        self.assertEqual(before, self.snapshot())
+        self.refresh()
+        self.assertTrue(self.config.is_symlink())
+        self.assertIn("// keep", real.read_text())
+        self.assertIn('"sample"', real.read_text())
+
+    def test_preview_rejects_malformed_config_and_preserves_it(self):
+        self.directory.mkdir()
+        self.config.write_text('{"providers":{}, "providers":{}}')
+        before = self.snapshot()
+        for preview in (True, False):
+            self.assertIn("重复", self.refresh(False, dry_run=preview))
+            self.assertEqual(before, self.snapshot())
+
+    def test_preview_refuses_read_only_file_before_contacting_server(self):
+        self.directory.mkdir()
+        self.config.write_text("{}")
+        self.config.chmod(0o400)
+        before = self.snapshot()
+        for preview in (True, False):
+            self.assertIn("权限预检失败", self.refresh(False, dry_run=preview))
+            self.assertEqual(before, self.snapshot())
+        self.assertEqual(self.server.requests, [])
+
+    def test_preview_cannot_pass_on_invalid_server_data(self):
+        self.public["data"] = []
+        before = self.snapshot()
+        for preview in (True, False):
+            self.assertIn("为空", self.refresh(False, dry_run=preview))
+            self.assertEqual(before, self.snapshot())
+
+    def test_preview_authenticates_on_tty_without_saving_or_echoing_key(self):
+        self.server.auth = "Bearer preview-test-key"
+        self.card["reasoning_levels"] = ["high"]
+        before = self.snapshot()
+        # Establish a controlling terminal in a fresh process, not in the
+        # threaded test runner. The two endpoint prompts still read stdin.
+        wrapper = (
+            "import fcntl, os, sys, termios; "
+            "fcntl.ioctl(int(sys.argv[1]), termios.TIOCSCTTY, 0); "
+            "os.execv(sys.argv[2], sys.argv[2:])"
+        )
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        with subprocess.Popen(
+            [sys.executable, "-IB", "-c", wrapper, str(slave), str(SCRIPT), "--dry-run"],
+            pass_fds=(slave,), start_new_session=True,
+            env={**os.environ, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home)},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as process:
+            try:
+                process.stdin.write(f"127.0.0.1\n{self.server.server_port}\n".encode())
+                process.stdin.flush()
+                terminal = b""
+                deadline = time.monotonic() + 8
+                while b"API Key:" not in terminal:
+                    if not select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+                        self.fail("API key prompt not received on /dev/tty")
+                    terminal += os.read(master, 1024)
+                os.write(master, b"preview-test-key\n")
+                out, err = process.communicate(timeout=8)
+                while select.select([master], [], [], 0)[0]:
+                    terminal += os.read(master, 1024)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        self.assertEqual(process.returncode, 0, err)
+        self.assertEqual(self.server.requests, [LIST, LIST])
+        self.assertIn(b"*" * len("preview-test-key"), terminal)
+        self.assertNotIn(b"preview-test-key", terminal + out + err)
+        self.assertEqual(before, self.snapshot())
 
     def test_generic_defaults_only_for_missing_endpoint(self):
         for status in (404, 405):
