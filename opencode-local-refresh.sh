@@ -602,10 +602,16 @@ def reported_levels(row, source):
     return tuple(levels)
 
 
+def require_complete(page, source):
+    if page.get("has_more") or page.get("next"):
+        raise ValueError(f"{source} 返回了分页结果，无法用单页覆盖完整模型列表。")
+
+
 def status_details(server, visible, missing):
     status = server.get("/v1/models/status", optional=True)
     if status is None:
         return {}
+    require_complete(status, "/v1/models/status")
     # Some servers route this path to /v1/models/{id}.
     if status.get("object") == "model" and status.get("id") == "status" and "status" in visible:
         return {}
@@ -664,8 +670,7 @@ def inventory(server):
     public = server.get("/v1/models")
     if public.get("object") != "list":
         raise ValueError("/v1/models 响应的 object 字段不是 list。")
-    if public.get("has_more") or public.get("next"):
-        raise ValueError("/v1/models 返回了分页结果，无法用单页覆盖完整模型列表。")
+    require_complete(public, "/v1/models")
     visible = by_id(public.get("data"), "/v1/models.data")
     if not visible:
         raise ValueError("服务返回的模型列表为空，请检查服务是否已加载模型。")

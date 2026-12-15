@@ -437,6 +437,26 @@ class RefreshTest(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(), original)
                 self.assertEqual(self.config.stat().st_mtime_ns, timestamp)
 
+    def test_partial_status_cannot_authorize_removals(self):
+        self.card["reasoning_levels"] = ["low"]
+        self.public["data"].append({"object": "model", "id": "existing", "reasoning_levels": ["on"]})
+        self.refresh()
+        before = self.snapshot()
+        # All missing levels are present on page one, but later pages could
+        # contradict the proposed removal of the previously visible model.
+        self.public["data"][1] = {"object": "model", "id": "new"}
+        page = {"models": [{"id": "new", "reasoning_levels": ["high"]}]}
+        for marker in ({"has_more": True}, {"next": "page2"}):
+            self.server.routes[STATUS] = (200, {**page, **marker})
+            for preview in (True, False):
+                with self.subTest(marker=marker, preview=preview):
+                    error = self.refresh(False, dry_run=preview)
+                    self.assertIn("/v1/models/status 返回了分页结果", error)
+                    self.assertEqual(before, self.snapshot())
+        self.server.routes[STATUS] = (200, {**page, "has_more": False, "next": None})
+        self.assertIn("[移除] existing", self.refresh(dry_run=True))
+        self.assertEqual(before, self.snapshot())
+
     def test_inconsistent_sources_do_not_create_config(self):
         self.card["reasoning_levels"] = ["low"]
         self.public["data"].append({"object": "model", "id": "other"})
