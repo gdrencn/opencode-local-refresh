@@ -9,6 +9,7 @@ class Model(NamedTuple):
     name: str
     levels: tuple
     limits: dict
+    uses_defaults: bool
 
 
 def valid_id(value):
@@ -16,16 +17,26 @@ def valid_id(value):
             and value.isprintable() and not any(t in value for t in ("#", "{env:", "{file:", "${")))
 
 
-def by_id(rows, source):
+def require_complete(page, source):
+    if page.get("has_more") or page.get("next"):
+        raise ValueError(f"{source} 返回了分页结果，无法用单页覆盖完整模型列表。")
+
+
+def index_models(page, source, field):
+    rows = page.get(field)
     if not isinstance(rows, list):
-        raise ValueError(f"{source} 缺少模型列表。")
+        raise ValueError(f"{source}.{field} 缺少模型列表。")
+    if "model_count" in page:
+        count = page["model_count"]
+        if type(count) is not int or count != len(rows):
+            raise ValueError(f"{source} 的 model_count 与实际 {len(rows)} 条记录不符。")
     indexed = {}
     for index, row in enumerate(rows):
         model = row.get("id") if isinstance(row, dict) else None
         if not valid_id(model):
-            raise ValueError(f"{source}[{index}].id 无效。")
+            raise ValueError(f"{source}.{field}[{index}].id 无效。")
         if model in indexed:
-            raise ValueError(f"{source}[{index}].id 重复：{model!r}。")
+            raise ValueError(f"{source}.{field}[{index}].id 重复：{model!r}。")
         indexed[model] = row
     return indexed
 
@@ -45,11 +56,6 @@ def reported_levels(row, source):
     return tuple(levels)
 
 
-def require_complete(page, source):
-    if page.get("has_more") or page.get("next"):
-        raise ValueError(f"{source} 返回了分页结果，无法用单页覆盖完整模型列表。")
-
-
 def status_details(server, visible, missing):
     status = server.get("/v1/models/status", optional=True)
     if status is None:
@@ -58,11 +64,7 @@ def status_details(server, visible, missing):
     # Some servers route this path to /v1/models/{id}.
     if status.get("object") == "model" and status.get("id") == "status" and "status" in visible:
         return {}
-    details = by_id(status.get("models"), "/v1/models/status.models")
-    if "model_count" in status:
-        count = status["model_count"]
-        if type(count) is not int or count != len(details):
-            raise ValueError(f"/v1/models/status 的 model_count 与实际 {len(details)} 条状态不符。")
+    details = index_models(status, "/v1/models/status", "models")
     absent = missing - details.keys()
     if absent:
         raise ValueError("/v1/models/status 缺少模型状态：" + ", ".join(sorted(absent)))
@@ -89,16 +91,17 @@ def normalize_model(card, levels, detail):
             value = detail.get(key)
         if type(value) is int and value > 0:
             limits[field] = value
-    return Model(card["id"], levels, limits)
+    # Keep provenance separate: a service can explicitly advertise DEFAULT_LEVELS.
+    return Model(card["id"], levels or DEFAULT_LEVELS, limits, uses_defaults=not levels)
 
 
 def render_model(model):
     variants = []
-    for level in model.levels or DEFAULT_LEVELS:
+    for level in model.levels:
         body = {"enable_thinking": level != "off"}
         if level not in ("off", "on"):
             body["reasoning_effort"] = level
-        variants.append({"id": level if model.levels else "*" + level, "body": body})
+        variants.append({"id": level, "body": body})
     entry = {
         "name": model.name,
         "capabilities": {"reasoning": {"supported": True}},
@@ -114,7 +117,7 @@ def inventory(server):
     if public.get("object") != "list":
         raise ValueError("/v1/models 响应的 object 字段不是 list。")
     require_complete(public, "/v1/models")
-    visible = by_id(public.get("data"), "/v1/models.data")
+    visible = index_models(public, "/v1/models", "data")
     if not visible:
         raise ValueError("服务返回的模型列表为空，请检查服务是否已加载模型。")
     inline = {}
@@ -125,7 +128,7 @@ def inventory(server):
             inline[model] = reported_levels(card, "/v1/models")
     missing = visible.keys() - inline.keys()
     details = status_details(server, visible, missing) if missing else {}
-    return {
-        name: render_model(normalize_model(card, inline.get(name), details.get(name, {})))
+    return [
+        normalize_model(card, inline.get(name), details.get(name, {}))
         for name, card in visible.items()
-    }
+    ]

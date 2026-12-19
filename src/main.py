@@ -8,7 +8,7 @@ import termios
 from .client import Server, endpoint
 from .config import Config, plan, save
 from .environment import environment
-from .models import inventory
+from .models import inventory, render_model
 from .output import ask_endpoint, masked_key, show_config, show_environment, show_models, show_result
 
 
@@ -27,16 +27,17 @@ def refresh(preview):
     server = Server(scheme, address, masked_key)
     url = server.origin + "/v1"
     try:
-        models = inventory(server)
+        catalog = inventory(server)
     except ValueError as exc:
         raise ValueError(f"{exc}\n未修改配置。") from exc
     if preview:
         print("  认证通过（API Key）" if server.key else f"  {url} · 匿名访问成功")
+    models = {model.name: render_model(model) for model in catalog}
     result, changes, base = plan(config, url, models)
     config.check_current()
     if not preview:
         save(config, result)
-    show_models(models, changes)
+    show_models(catalog, changes)
     show_result(config, result != config.before, changes, base, preview)
 
 

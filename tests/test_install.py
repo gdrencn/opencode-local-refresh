@@ -25,7 +25,7 @@ INSTALLER = ROOT / "install.sh"
 START = "<<'INSTALL'\n"
 API = "https://api.github.com/repos/gdrencn/opencode-local-refresh/releases/latest"
 CDN = "https://release-assets.githubusercontent.com/asset?token=signed"
-TAG = "v1.2.0"
+TAG = "v1.2.1"
 LEGACY = b"#!/bin/sh\n# opencode-local-refresh: standalone Linux installer and refresh command\nset -eu\n"
 
 
@@ -284,6 +284,15 @@ exec {shlex.quote(sys.executable)} -IBS -c "import sys; sys.version_info = (3, 6
             self.assertNotIn("SHA-256", result.stdout)
             self.assertIn(f"安装路径：{self.target}", result.stdout)
         self.assertFalse((self.home / "config").exists())
+
+    def test_oversized_local_script_cannot_replace_an_updatable_install(self):
+        self.cli("--install")
+        with self.script.open("ab") as source:
+            source.truncate(2 * 1024 * 1024 + 1)
+        result = self.cli("--install", success=False)
+        self.assertIn("本地脚本超过 2 MiB", result.stderr)
+        self.assertEqual(self.sudo_log.read_text(), "sudo\n")
+        self.assertEqual(self.target.read_bytes(), self.original)
 
     def test_refuse_conflicts_and_missing_path(self):
         self.bin.mkdir(parents=True)

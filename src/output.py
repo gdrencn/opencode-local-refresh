@@ -83,18 +83,16 @@ def masked_key(origin):
     return key.decode("ascii")
 
 
-def show_models(models, changes):
-    print(f"\n模型与思考档位（服务端 {len(models)} 个模型）")
-    defaults = False
-    for model, entry in models.items():
-        levels = [v["id"] for v in entry["variants"]]
-        defaults = defaults or levels[0].startswith("*")
-        kind = next(kind for kind, ids in changes.items() if model in ids)
-        print(f"  [{kind}] {model}: {', '.join(levels)}")
+def show_models(catalog, changes):
+    print(f"\n模型与思考档位（服务端 {len(catalog)} 个模型）")
+    for model in catalog:
+        kind = next(kind for kind, ids in changes.items() if model.name in ids)
+        note = "（默认）" if model.uses_defaults else ""
+        print(f"  [{kind}] {model.name}: {', '.join(model.levels)}{note}")
     for model in sorted(changes["移除"]):
         print("  [移除] " + (model if valid_id(model) else "（已隐藏无效 ID）"))
-    if defaults:
-        print("  * 为脚本默认档位，服务端未确认支持。")
+    if any(model.uses_defaults for model in catalog):
+        print("  [提示] 标注“默认”的模型未提供思考档位，由脚本自动赋予。")
 
 
 def show_result(config, changed, changes, base, preview):

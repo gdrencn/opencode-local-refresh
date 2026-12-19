@@ -19,6 +19,9 @@ import unittest
 SCRIPT = Path(__file__).resolve().parents[1] / "opencode-local-refresh.sh"
 LIST = "/v1/models"
 STATUS = "/v1/models/status"
+DEFAULT_LEVELS = ["off", "low", "medium", "xhigh"]
+DEFAULT_TEXT = ", ".join(DEFAULT_LEVELS)
+DEFAULT_HINT = "  [提示] 标注“默认”的模型未提供思考档位，由脚本自动赋予。"
 
 
 class LoopbackServer(ThreadingHTTPServer):
@@ -104,8 +107,7 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(self.server.requests, [LIST, STATUS])
         self.assertIn(str(cli), output)
         self.assertIn(str(self.config), output)
-        self.assertIn("sample", output)
-        self.assertIn("*xhigh", output)
+        self.assertIn(f"  [新增] sample: {DEFAULT_TEXT}（默认）", output.splitlines())
         self.assertIn("只读预演", output)
         self.assertIn("将新建文件", output)
         self.assertIn("新增服务地址", output)
@@ -279,33 +281,67 @@ class RefreshTest(unittest.TestCase):
         self.assertNotIn(b"preview-test-key", terminal + out + err)
         self.assertEqual(before, self.snapshot())
 
-    def test_default_markers_are_never_sent_and_empty_levels_need_no_lookup(self):
+    def test_empty_levels_and_missing_status_use_plain_default_variants(self):
         self.card["reasoning_levels"] = []
         self.refresh()
         self.assertEqual(self.server.requests, [LIST])
         inline = self.variants()
-        self.assertEqual(inline[0], {"id": "*off", "body": {"enable_thinking": False}})
-        self.assertEqual(inline[-1], {"id": "*xhigh", "body": {
-            "enable_thinking": True, "reasoning_effort": "xhigh"}})
+        self.assertEqual(inline, [
+            {"id": "off", "body": {"enable_thinking": False}},
+            {"id": "low", "body": {"enable_thinking": True, "reasoning_effort": "low"}},
+            {"id": "medium", "body": {"enable_thinking": True, "reasoning_effort": "medium"}},
+            {"id": "xhigh", "body": {"enable_thinking": True, "reasoning_effort": "xhigh"}},
+        ])
         del self.card["reasoning_levels"]
-        self.public["data"].append({"id": "second", "object": "model"})
         for status in (404, 405):
             with self.subTest(status=status):
                 self.server.routes[STATUS] = (status, {})
-                output = self.refresh()
-                variants = self.variants()
-                self.assertEqual([v["id"] for v in variants], ["*off", "*low", "*medium", "*xhigh"])
-                self.assertEqual(variants, inline)
-                for model in ("sample", "second"):
-                    self.assertIn(f"{model}: *off, *low, *medium, *xhigh", output)
-                self.assertEqual(output.count("脚本默认档位"), 1)
+                lines = self.refresh().splitlines()
+                self.assertIn(f"  [不变] sample: {DEFAULT_TEXT}（默认）", lines)
+                self.assertEqual(lines.count(DEFAULT_HINT), 1)
+                self.assertEqual(self.variants(), inline)
+
+    def test_level_source_changes_only_affect_the_report(self):
+        self.card["reasoning_levels"] = []
+        self.refresh()
+        before = self.snapshot()
+        for levels, suffix in ((DEFAULT_LEVELS, ""), ([], "（默认）")):
+            self.card["reasoning_levels"] = levels
+            for preview in (True, False):
+                with self.subTest(levels=levels, preview=preview):
+                    output = self.refresh(dry_run=preview)
+                    lines = output.splitlines()
+                    self.assertIn(f"  [不变] sample: {DEFAULT_TEXT}{suffix}", lines)
+                    self.assertEqual(lines.count(DEFAULT_HINT), 0 if levels else 1)
+                    self.assertIn("无需刷新" if preview else "未重写文件", output)
+                    self.assertEqual(before, self.snapshot())
+
+    def test_v120_starred_defaults_migrate_once(self):
+        self.card["reasoning_levels"] = DEFAULT_LEVELS
+        self.refresh()
+        original = self.config.read_bytes()
+        self.card["reasoning_levels"] = []
+        legacy = json.loads(original)
+        for variant in legacy["providers"]["local"]["models"]["sample"]["variants"]:
+            variant["id"] = "*" + variant["id"]
+        self.config.write_text(json.dumps(legacy))
+
+        before = self.snapshot()
+        preview = self.refresh(dry_run=True)
+        self.assertEqual(before, self.snapshot())
+        for report in (preview, self.refresh()):
+            self.assertIn(f"  [更新] sample: {DEFAULT_TEXT}（默认）", report.splitlines())
+        self.assertEqual(json.loads(self.config.read_bytes()), json.loads(original))
+        migrated = self.snapshot()
+        self.assertIn("未重写文件", self.refresh())
+        self.assertEqual(migrated, self.snapshot())
 
     def test_inline_levels_do_not_need_status_or_a_key(self):
         self.card["reasoning_levels"] = ["low", "high"]
         self.server.routes[STATUS] = (401, {})
         output = self.refresh()
         self.assertIn("sample: low, high", output)
-        self.assertNotIn("脚本默认档位", output)
+        self.assertNotIn("默认", output)
         self.assertEqual(self.server.requests, [LIST])
         self.assertEqual(self.variants()[1], {
             "id": "high", "body": {"enable_thinking": True, "reasoning_effort": "high"}})
@@ -325,6 +361,7 @@ class RefreshTest(unittest.TestCase):
         self.public["data"].extend([
             {"id": "second", "object": "model"}, {"id": "third", "object": "model"},
             {"id": "default", "object": "model", "reasoning_levels": []},
+            {"id": "explicit", "object": "model", "reasoning_levels": DEFAULT_LEVELS},
         ])
         self.server.routes[STATUS] = (200, {"models": [
             {"id": "sample", "reasoning_levels": levels[::-1], "max_tokens": 999},
@@ -332,14 +369,22 @@ class RefreshTest(unittest.TestCase):
             {"id": "third", "reasoning_levels": []},
         ]})
         self.server.requests.clear()
-        self.assertIn("[不变] sample", self.refresh(dry_run=True))
+        preview = self.refresh(dry_run=True)
         self.assertEqual(self.config.read_bytes(), original)
-        self.assertIn("[不变] sample", self.refresh())
+        for report in (preview, self.refresh()):
+            lines = report.splitlines()
+            self.assertIn("[不变] sample", report)
+            self.assertIn(f"  [新增] explicit: {DEFAULT_TEXT}", lines)
+            for model in ("third", "default"):
+                self.assertIn(f"  [新增] {model}: {DEFAULT_TEXT}（默认）", lines)
+            self.assertEqual(report.count("（默认）"), 2)
+            self.assertEqual(lines.count(DEFAULT_HINT), 1)
         self.assertEqual(self.server.requests, [LIST, STATUS, LIST, STATUS])
         models = json.loads(self.config.read_bytes())["providers"]["local"]["models"]
         self.assertEqual(models["sample"], expected)
         self.assertEqual(models["second"], {**expected, "name": "second"})
         self.assertEqual(models["third"]["variants"], models["default"]["variants"])
+        self.assertEqual(models["explicit"]["variants"], models["default"]["variants"])
 
     def test_retry_only_transient_failures_and_keep_original_on_exhaustion(self):
         self.card["reasoning_levels"] = ["low"]
@@ -419,7 +464,7 @@ class RefreshTest(unittest.TestCase):
         ])
         rows[0]["reasoning_levels"] = []
         self.refresh()
-        self.assertEqual(self.variants()[0], {"id": "*off", "body": {"enable_thinking": False}})
+        self.assertEqual([v["id"] for v in self.variants()], DEFAULT_LEVELS)
 
     def test_status_failure_is_not_absence(self):
         self.refresh()
@@ -428,6 +473,7 @@ class RefreshTest(unittest.TestCase):
         for response in [
             (401, {}), (403, {}), (500, {}), (200, b"{"), (200, {"models": []}),
             (200, {"models": [{"id": "sample"}]}),
+            (200, {"models": [{"id": "sample", "reasoning_levels": []}], "model_count": 2}),
             (200, {"models": [{"id": "sample", "reasoning_levels": None}]}),
             (200, {"models": [{"id": "sample", "reasoning_levels": ["low", "low"]}]}),
         ]:
@@ -436,6 +482,20 @@ class RefreshTest(unittest.TestCase):
                 self.assertIn("未修改配置", self.refresh(False))
                 self.assertEqual(self.config.read_bytes(), original)
                 self.assertEqual(self.config.stat().st_mtime_ns, timestamp)
+
+    def test_incomplete_model_count_cannot_authorize_removals(self):
+        self.card["reasoning_levels"] = []
+        self.public["data"].append({"object": "model", "id": "existing", "reasoning_levels": ["on"]})
+        self.public["model_count"] = 2
+        self.refresh()
+        before = self.snapshot()
+        self.public["data"].pop()
+        for count in (2, True):
+            self.public["model_count"] = count
+            for preview in (True, False):
+                with self.subTest(count=count, preview=preview):
+                    self.assertIn("/v1/models 的 model_count", self.refresh(False, dry_run=preview))
+                    self.assertEqual(before, self.snapshot())
 
     def test_partial_status_cannot_authorize_removals(self):
         self.card["reasoning_levels"] = ["low"]

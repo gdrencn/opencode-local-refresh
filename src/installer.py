@@ -203,6 +203,13 @@ def destination():
     return path
 
 
+def read_script(file, label):
+    data = file.read(LIMIT + 1)
+    if len(data) > LIMIT:
+        raise ValueError(f"{label}超过 2 MiB 限制，拒绝安装或覆盖。")
+    return data
+
+
 def installed(path):
     try:
         mode = path.lstat().st_mode
@@ -211,10 +218,7 @@ def installed(path):
     if not stat.S_ISREG(mode):
         raise ValueError(f"目标不是普通文件：{path}。拒绝覆盖。")
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
-        data = file.read(LIMIT + 1)
-    if len(data) > LIMIT:
-        raise ValueError("目标文件过大，拒绝覆盖。")
-    return data
+        return read_script(file, "目标文件")
 
 
 def main(action, source, running):
@@ -233,7 +237,8 @@ def main(action, source, running):
     preview = action == "bootstrap" and source == "--dry-run"
     if action == "--install":
         tag = running
-        data = Path(source).read_bytes()
+        with open(source, "rb") as file:
+            data = read_script(file, "本地脚本")
         if script_tag(data) != tag:
             raise ValueError("本地安装文件与当前版本不符。")
     else:
